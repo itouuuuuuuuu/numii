@@ -5,22 +5,72 @@
 #   numii "2+3"        -> Single expression mode (pass-through to numi-cli)
 #   numii -c "2+3"      -> Single expression mode with clipboard copy
 #   numii -p 20 "2+3"  -> With precision option
+#   echo "2+3" | numii -> Evaluate each line of stdin
 
 set -euo pipefail
 
 VERSION="1.1.0"
 
-if ! command -v numi-cli &> /dev/null; then
-  echo "Error: numi-cli is not installed."
-  echo "Install with: brew install nikolaeu/numi/numi-cli"
-  exit 1
-fi
+usage() {
+  cat <<'EOF'
+Usage: numii [OPTIONS] [EXPRESSION]
 
-# Parse options for interactive mode
+Without EXPRESSION, starts interactive mode (or evaluates each line of stdin
+when it is not a terminal).
+
+Options:
+  -c, --copy               Copy result to clipboard
+  -p, --precision N        Set decimal precision
+  -n, --no-cache           Disable cache
+  -v, --verbose            Verbose output
+  -l, --locale LOCALE      Set locale
+  -h, --help               Show this help
+  -V, --version            Show version
+EOF
+}
+
+die() {
+  echo "Error: $*" >&2
+  exit 1
+}
+
+copy_to_clipboard() {
+  if command -v pbcopy &> /dev/null; then
+    pbcopy
+  elif command -v wl-copy &> /dev/null; then
+    wl-copy
+  elif command -v xclip &> /dev/null; then
+    xclip -selection clipboard
+  elif command -v xsel &> /dev/null; then
+    xsel --clipboard --input
+  else
+    echo "Error: no clipboard command found (pbcopy, wl-copy, xclip, xsel)" >&2
+    return 1
+  fi
+}
+
+# Replaces `ans` with the last result, leaving the outcome in $substituted.
+# Only a standalone word is replaced so that words containing it (e.g.
+# "francs") reach numi-cli intact. The match is done with a plain ERE because
+# word-boundary syntax differs between macOS and GNU regex.
+substitute_ans() {
+  local rest="$1" tail=""
+  local re='^(.*[^[:alnum:]_])?ans([^[:alnum:]_].*)?$'
+  while [[ "$rest" =~ $re ]]; do
+    tail="$last_result${BASH_REMATCH[2]:-}$tail"
+    rest="${BASH_REMATCH[1]:-}"
+  done
+  substituted="$rest$tail"
+}
+
+# Parse options
 NUMI_OPTS=()
+COPY=false
+NO_CACHE=false
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    -p|--precision)
+    -p|--precision|-l|--locale)
+      [[ $# -ge 2 ]] || die "option $1 requires a value"
       NUMI_OPTS+=("$1" "$2")
       shift 2
       ;;
@@ -28,76 +78,117 @@ while [[ $# -gt 0 ]]; do
       COPY=true
       shift
       ;;
+    -h|--help)
+      usage
+      exit
+      ;;
     -V|--version)
       echo "numii $VERSION"
       exit
       ;;
-    -n|--no-cache|-v|--verbose)
+    -n|--no-cache)
+      NO_CACHE=true
       NUMI_OPTS+=("$1")
       shift
       ;;
-    -l|--locale)
-      NUMI_OPTS+=("$1" "$2")
-      shift 2
+    -v|--verbose)
+      NUMI_OPTS+=("$1")
+      shift
+      ;;
+    --)
+      shift
+      break
       ;;
     *)
-      # Has an expression argument: pass everything to numi-cli
-      result=$(numi-cli ${NUMI_OPTS[@]+"${NUMI_OPTS[@]}"} "$@")
-      echo "$result"
-      if [ "${COPY:-}" = true ]; then
-        printf '%s' "$result" | pbcopy
-        echo "(copied)" >&2
-      fi
-      exit
+      break
       ;;
   esac
 done
 
-# Interactive mode
-echo "Numi Interactive Mode (type 'exit' or Ctrl+D to quit, 'copy'/'cp' to copy last result, 'ans' for last result)"
-if [ ${#NUMI_OPTS[@]} -gt 0 ]; then
-  echo "Options: ${NUMI_OPTS[*]}"
+if ! command -v numi-cli &> /dev/null; then
+  echo "Error: numi-cli is not installed." >&2
+  echo "Install with: brew install nikolaeu/numi/numi-cli" >&2
+  exit 1
 fi
-echo ""
+
+# Single expression mode: pass everything to numi-cli
+if [[ $# -gt 0 ]]; then
+  if [ "$COPY" != true ]; then
+    exec numi-cli ${NUMI_OPTS[@]+"${NUMI_OPTS[@]}"} "$@"
+  fi
+  result=$(numi-cli ${NUMI_OPTS[@]+"${NUMI_OPTS[@]}"} "$@")
+  echo "$result"
+  printf '%s' "$result" | copy_to_clipboard
+  echo "(copied)" >&2
+  exit
+fi
+
+# Banner, prompt and line editing only make sense on a terminal; piped input
+# is evaluated line by line with nothing but the results on stdout.
+if [ -t 0 ]; then
+  interactive=true
+  echo "Numi Interactive Mode (type 'exit' or Ctrl+D to quit, 'copy'/'cp' to copy last result, 'ans' for last result)"
+  if [ ${#NUMI_OPTS[@]} -gt 0 ]; then
+    echo "Options: ${NUMI_OPTS[*]}"
+  fi
+  echo ""
+  # numi-cli refreshes its remote data (exchange rates etc.) inside the call
+  # that finds its cache expired, which makes the first answer of a session
+  # slow. Trigger that refresh now, while the first expression is being typed.
+  if [ "$NO_CACHE" != true ]; then
+    numi-cli ${NUMI_OPTS[@]+"${NUMI_OPTS[@]}"} "1" < /dev/null > /dev/null 2>&1 &
+  fi
+else
+  interactive=false
+fi
 
 last_result=""
+substituted=""
 
 while true; do
-  if ! read -erp "> " input; then
-    echo ""
-    break
+  if [ "$interactive" = true ]; then
+    if ! read -erp "> " input; then
+      echo ""
+      break
+    fi
+  else
+    # A final line without a trailing newline still has to be evaluated.
+    read -r input || [ -n "$input" ] || break
   fi
 
   # Skip empty input
   [ -z "$input" ] && continue
 
   # Add to history for arrow-key recall
-  history -s "$input"
+  [ "$interactive" = true ] && history -s "$input"
 
   # Special commands
   case "$input" in
     exit|quit) break ;;
     copy|cp)
-      if [ -n "$last_result" ]; then
-        printf '%s' "$last_result" | pbcopy
+      if [ -z "$last_result" ]; then
+        echo "No result to copy"
+      elif printf '%s' "$last_result" | copy_to_clipboard; then
         echo "Copied: $last_result"
       else
-        echo "No result to copy"
+        echo "Copy failed" >&2
       fi
       continue
       ;;
   esac
 
-  # Replace 'ans' with the last result
-  if [[ "$input" =~ ans ]]; then
-    if [ -z "$last_result" ]; then
-      echo "No previous result"
-      continue
-    fi
-    input="${input//ans/$last_result}"
+  substitute_ans "$input"
+  if [ "$substituted" != "$input" ] && [ -z "$last_result" ]; then
+    echo "No previous result"
+    continue
   fi
 
-  result=$(numi-cli ${NUMI_OPTS[@]+"${NUMI_OPTS[@]}"} "$input" 2>&1) || true
-  echo "$result"
-  last_result="$result"
+  # A failed evaluation is shown but must not become `ans`, otherwise the next
+  # expression would have an error message spliced into it.
+  if result=$(numi-cli ${NUMI_OPTS[@]+"${NUMI_OPTS[@]}"} "$substituted" 2>&1); then
+    echo "$result"
+    [ -n "$result" ] && last_result="$result"
+  else
+    echo "$result" >&2
+  fi
 done
